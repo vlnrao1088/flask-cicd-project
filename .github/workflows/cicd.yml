@@ -9,6 +9,10 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: flask-production
+  cancel-in-progress: false
+
 env:
   AWS_REGION: us-east-1
   AWS_ACCOUNT_ID: "733360597550"
@@ -21,21 +25,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # Step 1: Checkout source code
       - name: Checkout source code
         uses: actions/checkout@v4
 
+      # Step 2: Install dependencies
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
+      # Step 3: Run tests
       - name: Run tests
         run: |
           python -m pytest -v
-            - name: Inspect GitHub OIDC claims
-        env:
-          TOKEN_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
-          TOKEN_REQUEST: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
+
+      # Step 4: Inspect GitHub OIDC claims
+      - name: Inspect GitHub OIDC claims
         run: |
           python - <<'PY'
           import os
@@ -43,14 +49,16 @@ jobs:
           import base64
           import urllib.request
 
-          url = os.environ["TOKEN_URL"]
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          token_request = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+
           separator = "&" if "?" in url else "?"
           url += separator + "audience=sts.amazonaws.com"
 
           request = urllib.request.Request(
               url,
               headers={
-                  "Authorization": "Bearer " + os.environ["TOKEN_REQUEST"]
+                  "Authorization": "Bearer " + token_request
               }
           )
 
@@ -67,17 +75,20 @@ jobs:
           print("Issuer:", claims.get("iss"))
           print("Audience:", claims.get("aud"))
           print("Subject:", claims.get("sub"))
-          PY    
+          PY
 
+      # Step 5: Configure AWS credentials
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
+      # Step 6: Login to Amazon ECR
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
+      # Step 7: Build Docker image
       - name: Build Docker image
         run: |
           IMAGE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
@@ -86,42 +97,9 @@ jobs:
 
           docker build -t "$IMAGE" .
 
+      # Step 8: Push Docker image
       - name: Push Docker image
         run: |
           docker push "$IMAGE"
 
-      - name: Deploy to EC2
-        run: |
-          echo "Deploying image: $IMAGE"
-
-          python - <<'PY'
-          import json
-          import os
-
-          image = os.environ["IMAGE"]
-          region = os.environ["AWS_REGION"]
-          registry = image.split("/")[0]
-
-          commands = [
-              "set -e",
-              f"aws ecr get-login-password --region {region} | "
-              f"docker login --username AWS --password-stdin {registry}",
-              f"docker pull {image}",
-              "docker stop flask-container || true",
-              "docker rm flask-container || true",
-              f"docker run -d --restart unless-stopped "
-              f"--name flask-container -p 5000:5000 {image}",
-              "curl --fail --retry 10 --retry-delay 3 "
-              "--retry-connrefused http://localhost:5000/health"
-          ]
-
-          with open("ssm-parameters.json", "w") as file:
-              json.dump({"commands": commands}, file)
-          PY
-
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --parameters file://ssm-parameters.json \
-            --query "Command.CommandId" \
-            --output 
+      # Step 9: Deploy
