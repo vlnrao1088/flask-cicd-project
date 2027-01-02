@@ -112,47 +112,4 @@ jobs:
               "set -o pipefail",
 
               "echo 'Logging in to Amazon ECR'",
-              f"aws ecr get-login-password --region {region} | "
-              f"docker login --username AWS --password-stdin {registry}",
-
-              "echo 'Pulling Docker image'",
-              f"docker pull {image}",
-
-              "echo 'Stopping old container'",
-              f"docker stop {container} || true",
-
-              "echo 'Removing old container'",
-              f"docker rm {container} || true",
-
-              "echo 'Starting new container'",
-              f"docker run -d --restart unless-stopped "
-              f"--name {container} -p 5000:5000 {image}",
-
-              "echo 'Checking Flask application health'",
-
-              "healthy=0",
-
-              "for attempt in $(seq 1 12); do "
-              f"if python3 -c \"{health_check}\"; then "
-              "healthy=1; "
-              "break; "
-              "fi; "
-              "echo 'Application not ready, retrying...'; "
-              "sleep 5; "
-              "done",
-
-              "if [ \"$healthy\" -ne 1 ]; then "
-              "echo 'Health check failed'; "
-              f"docker logs --tail 50 {container}; "
-              "exit 1; "
-              "fi",
-
-              "echo 'Health check passed'",
-
-              f"docker inspect {container} "
-              "--format '{{.Config.Image}}'",
-
-              "echo 'Deployment completed successfully'"
-          ]
-
-          with open("ssm-parameters.json",
+              f"aws ecr get-
