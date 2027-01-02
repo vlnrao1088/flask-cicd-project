@@ -19,30 +19,39 @@ env:
   ECR_REPOSITORY: flask-cicd
   EC2_INSTANCE_ID: i-0565762eff4f91f9b
   CONTAINER_NAME: flask-container
+  SNS_TOPIC_ARN: arn:aws:sns:us-east-1:733360597550:flask-cicd-notifications
 
 jobs:
+
   cicd:
     runs-on: ubuntu-latest
+
+    outputs:
+      failed_stage: ${{ steps.detect_failure.outputs.failed_stage }}
 
     steps:
 
       # Step 1: Checkout source code
       - name: Checkout source code
+        id: checkout
         uses: actions/checkout@v4
 
       # Step 2: Install Python dependencies
       - name: Install dependencies
+        id: dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
       # Step 3: Run pytest tests
       - name: Run tests
+        id: tests
         run: |
           python -m pytest -v
 
       # Step 4: Configure AWS credentials
       - name: Configure AWS credentials
+        id: aws_auth
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
@@ -50,10 +59,12 @@ jobs:
 
       # Step 5: Login to Amazon ECR
       - name: Login to Amazon ECR
+        id: ecr_login
         uses: aws-actions/amazon-ecr-login@v2
 
       # Step 6: Build Docker image
       - name: Build Docker image
+        id: docker_build
         run: |
           IMAGE="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
 
@@ -65,6 +76,7 @@ jobs:
 
       # Step 7: Push Docker image to ECR
       - name: Push Docker image
+        id: ecr_push
         run: |
           echo "Pushing Docker image: $IMAGE"
 
@@ -72,6 +84,7 @@ jobs:
 
       # Step 8: Deploy Docker image to EC2 using SSM
       - name: Deploy to EC2
+        id: deploy
         run: |
           set -e
 
@@ -98,11 +111,11 @@ jobs:
               "set -e",
               "set -o pipefail",
 
-              f"echo 'Logging in to Amazon ECR'",
+              "echo 'Logging in to Amazon ECR'",
               f"aws ecr get-login-password --region {region} | "
               f"docker login --username AWS --password-stdin {registry}",
 
-              f"echo 'Pulling Docker image'",
+              "echo 'Pulling Docker image'",
               f"docker pull {image}",
 
               "echo 'Stopping old container'",
@@ -142,62 +155,4 @@ jobs:
               "echo 'Deployment completed successfully'"
           ]
 
-          with open("ssm-parameters.json", "w") as file:
-              json.dump({"commands": commands}, file)
-          PY
-
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --parameters file://ssm-parameters.json \
-            --query "Command.CommandId" \
-            --output text)
-
-          echo "SSM Command ID: $COMMAND_ID"
-
-          for attempt in $(seq 1 60); do
-
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "$EC2_INSTANCE_ID" \
-              --query Status \
-              --output text 2>/dev/null || echo Pending)
-
-            echo "Deployment status: $STATUS"
-
-            case "$STATUS" in
-
-              Success)
-                echo "EC2 deployment successful"
-
-                aws ssm get-command-invocation \
-                  --command-id "$COMMAND_ID" \
-                  --instance-id "$EC2_INSTANCE_ID" \
-                  --query StandardOutputContent \
-                  --output text
-
-                exit 0
-                ;;
-
-              Failed|Cancelled|TimedOut|Undeliverable|Terminated)
-                echo "Deployment failed with status: $STATUS"
-
-                aws ssm get-command-invocation \
-                  --command-id "$COMMAND_ID" \
-                  --instance-id "$EC2_INSTANCE_ID" \
-                  --query '[StandardOutputContent,StandardErrorContent]' \
-                  --output text || true
-
-                exit 1
-                ;;
-
-              *)
-                sleep 5
-                ;;
-
-            esac
-
-          done
-
-          echo "Deployment timed out waiting for SSM command"
-          exit 1
+          with open("ssm-parameters.json",
