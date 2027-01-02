@@ -22,8 +22,8 @@ env:
   SNS_TOPIC_ARN: arn:aws:sns:us-east-1:733360597550:flask-cicd-notifications
 
 jobs:
-
   cicd:
+    name: Build Test and Deploy
     runs-on: ubuntu-latest
 
     outputs:
@@ -36,14 +36,14 @@ jobs:
         id: checkout
         uses: actions/checkout@v4
 
-      # Step 2: Install Python dependencies
+      # Step 2: Install dependencies
       - name: Install dependencies
         id: dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      # Step 3: Run pytest tests
+      # Step 3: Run tests
       - name: Run tests
         id: tests
         run: |
@@ -74,7 +74,7 @@ jobs:
 
           docker build -t "$IMAGE" .
 
-      # Step 7: Push Docker image to ECR
+      # Step 7: Push Docker image
       - name: Push Docker image
         id: ecr_push
         run: |
@@ -82,34 +82,219 @@ jobs:
 
           docker push "$IMAGE"
 
-      # Step 8: Deploy Docker image to EC2 using SSM
+      # Step 8: Deploy to EC2 using AWS SSM
       - name: Deploy to EC2
         id: deploy
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           echo "Deploying Docker image: $IMAGE"
 
-          python - <<'PY'
-          import json
-          import os
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-          image = os.environ["IMAGE"]
-          region = os.environ["AWS_REGION"]
-          registry = image.split("/")[0]
-          container = os.environ["CONTAINER_NAME"]
+          jq -n \
+            --arg image "$IMAGE" \
+            --arg region "$AWS_REGION" \
+            --arg registry "$REGISTRY" \
+            --arg container "$CONTAINER_NAME" \
+            '{
+              commands: [
+                "set -e",
+                "set -o pipefail",
 
-          health_check = (
-              "import json,urllib.request; "
-              "response=urllib.request.urlopen("
-              "'http://127.0.0.1:5000/health',timeout=5); "
-              "assert response.status == 200; "
-              "assert json.load(response).get('status') == 'healthy'"
-          )
+                "echo Logging in to Amazon ECR",
 
-          commands = [
-              "set -e",
-              "set -o pipefail",
+                ("aws ecr get-login-password --region " + $region +
+                 " | docker login --username AWS --password-stdin " + $registry),
 
-              "echo 'Logging in to Amazon ECR'",
-              f"aws ecr get-
+                "echo Pulling Docker image",
+
+                ("docker pull " + $image),
+
+                "echo Stopping old container",
+
+                ("docker stop " + $container + " || true"),
+
+                "echo Removing old container",
+
+                ("docker rm " + $container + " || true"),
+
+                "echo Starting new container",
+
+                ("docker run -d --restart unless-stopped --name " +
+                 $container + " -p 5000:5000 " + $image),
+
+                "echo Checking Flask application health",
+
+                "healthy=0",
+
+                "for attempt in $(seq 1 12); do if curl --fail --silent --output /dev/null http://127.0.0.1:5000/health; then healthy=1; break; fi; echo Application not ready; sleep 5; done",
+
+                "if [ \"$healthy\" -ne 1 ]; then echo Health check failed; docker logs --tail 50 " + $container + "; exit 1; fi",
+
+                "echo Health check passed",
+
+                ("docker inspect " + $container + " --format {{.Config.Image}}"),
+
+                "echo Deployment completed successfully"
+              ]
+            }' > ssm-parameters.json
+
+          echo "Sending deployment command to EC2"
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://ssm-parameters.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for attempt in $(seq 1 60); do
+
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null || echo Pending)
+
+            echo "Deployment status: $STATUS"
+
+            case "$STATUS" in
+
+              Success)
+                echo "EC2 deployment successful"
+
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query StandardOutputContent \
+                  --output text
+
+                exit 0
+                ;;
+
+              Failed|Cancelled|TimedOut|Undeliverable|Terminated)
+                echo "Deployment failed with status: $STATUS"
+
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query '[StandardOutputContent,StandardErrorContent]' \
+                  --output text || true
+
+                exit 1
+                ;;
+
+              *)
+                sleep 5
+                ;;
+
+            esac
+
+          done
+
+          echo "Deployment timed out waiting for SSM command"
+          exit 1
+
+      # Step 9: Identify failed stage
+      - name: Identify failed stage
+        id: detect_failure
+        if: ${{ failure() }}
+        env:
+          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
+          DEPENDENCIES_RESULT: ${{ steps.dependencies.outcome }}
+          TESTS_RESULT: ${{ steps.tests.outcome }}
+          AWS_AUTH_RESULT: ${{ steps.aws_auth.outcome }}
+          ECR_LOGIN_RESULT: ${{ steps.ecr_login.outcome }}
+          DOCKER_BUILD_RESULT: ${{ steps.docker_build.outcome }}
+          ECR_PUSH_RESULT: ${{ steps.ecr_push.outcome }}
+          DEPLOY_RESULT: ${{ steps.deploy.outcome }}
+        run: |
+          FAILED_STAGE="Unknown"
+
+          if [ "$CHECKOUT_RESULT" = "failure" ]; then
+            FAILED_STAGE="Checkout source code"
+          elif [ "$DEPENDENCIES_RESULT" = "failure" ]; then
+            FAILED_STAGE="Install dependencies"
+          elif [ "$TESTS_RESULT" = "failure" ]; then
+            FAILED_STAGE="Run tests"
+          elif [ "$AWS_AUTH_RESULT" = "failure" ]; then
+            FAILED_STAGE="Configure AWS credentials"
+          elif [ "$ECR_LOGIN_RESULT" = "failure" ]; then
+            FAILED_STAGE="Login to Amazon ECR"
+          elif [ "$DOCKER_BUILD_RESULT" = "failure" ]; then
+            FAILED_STAGE="Build Docker image"
+          elif [ "$ECR_PUSH_RESULT" = "failure" ]; then
+            FAILED_STAGE="Push Docker image"
+          elif [ "$DEPLOY_RESULT" = "failure" ]; then
+            FAILED_STAGE="Deploy to EC2"
+          fi
+
+          echo "Failed stage: $FAILED_STAGE"
+
+          echo "failed_stage=$FAILED_STAGE" >> "$GITHUB_OUTPUT"
+
+  # Step 10: SNS notification job
+  notify:
+    name: Send SNS Notification
+    runs-on: ubuntu-latest
+    needs: cicd
+
+    if: ${{ always() && (needs.cicd.result == 'success' || needs.cicd.result == 'failure') }}
+
+    steps:
+
+      - name: Configure AWS credentials for SNS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      # Step 11: Success notification
+      - name: Send success notification
+        if: ${{ needs.cicd.result == 'success' }}
+        shell: bash
+        run: |
+          MESSAGE="Pipeline completed successfully.
+
+          Repository: $GITHUB_REPOSITORY
+          Branch: $GITHUB_REF_NAME
+          Commit: $GITHUB_SHA
+          Status: SUCCESS
+          Deployment: EC2
+          Run URL: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          aws sns publish \
+            --topic-arn "$SNS_TOPIC_ARN" \
+            --subject "SUCCESS: Flask CI/CD Pipeline" \
+            --message "$MESSAGE"
+
+          echo "Success notification published"
+
+      # Step 12: Failure notification
+      - name: Send failure notification
+        if: ${{ needs.cicd.result == 'failure' }}
+        shell: bash
+        env:
+          FAILED_STAGE: ${{ needs.cicd.outputs.failed_stage }}
+        run: |
+          STAGE="${FAILED_STAGE:-Unknown}"
+
+          MESSAGE="Pipeline execution failed.
+
+          Repository: $GITHUB_REPOSITORY
+          Branch: $GITHUB_REF_NAME
+          Commit: $GITHUB_SHA
+          Status: FAILED
+          Failed Stage: $STAGE
+          Run URL: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          aws sns publish \
+            --topic-arn "$SNS_TOPIC_ARN" \
+            --subject "FAILED: Flask CI/CD Pipeline" \
+            --message "$MESSAGE"
+
+          echo "Failure notification published"
